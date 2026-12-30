@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS A320neo Cockpit MCDU
 // @namespace    geofs-a320neo-mcdu
-// @version      1.2.0
+// @version      1.3.0
 // @description  Two interactive 3D MCDUs on the A320neo centre pedestal. Flight simulation only.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://*.geo-fs.com/geofs.php*
@@ -276,6 +276,7 @@
     plan: emptyPlan(), tmpy: null, sec: null, init: emptyInit(), perf: emptyPerf(), phase: 'PREFLIGHT', fromRecord: null, geofsStatus: 'NOT SENT',
 
     restore() {
+      this.geofsSeen = store.get('geofsSeen', '');
       const s = store.get('fmgs', null);
       if (!s) return;
       Object.assign(this, { plan: Object.assign(emptyPlan(), s.plan), sec: s.sec || null, init: Object.assign(emptyInit(), s.init), perf: Object.assign(emptyPerf(), s.perf) });
@@ -454,7 +455,78 @@
     },
     fieldElev() { return nav.airport(this.plan.from)?.elev || 0; },
 
-    /* ---- Optional link to the GeoFS flight plan, verified by reading it back ---- */
+    /* ---- The GeoFS NAV panel's flight plan: read into the MCDU whenever it changes ---- */
+    geofsSeen: '', geofsPending: null,
+    // null: GeoFS exposes no plan. Otherwise the waypoints that have a usable position.
+    readGeofsPlan() {
+      const arr = G()?.flightPlan?.waypointArray;
+      if (!Array.isArray(arr)) return null;
+      const num = (...v) => { for (const x of v) { if (x !== null && x !== undefined && x !== '' && Number.isFinite(+x)) return +x; } return null; };
+      const out = [];
+      for (const w of arr) {
+        if (!w) continue;
+        const ident = String(w.ident || w.name || w.icao || w.navaid?.ident || '').trim().toUpperCase().slice(0, 9);
+        let lat = num(w.lat, w.latitude, w.navaid?.lat), lon = num(w.lon, w.lng, w.longitude, w.navaid?.lon);
+        if ((lat === null || lon === null || (!lat && !lon)) && ident) {
+          const known = nav.airport(ident) || nav.find(ident, telemetry.read())?.[0]; // position by name
+          if (known) { lat = known.lat; lon = known.lon; }
+        }
+        if (lat === null || lon === null || (!lat && !lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+        out.push({ ident: ident || 'WPT' + (out.length + 1), lat, lon, type: String(w.type || '').toUpperCase(), alt: num(w.alt), spd: num(w.spd) });
+      }
+      return out;
+    },
+    sameAsActive(pts) {
+      const mine = this.geofsJson();
+      return mine.length === pts.length && mine.every((p, i) => {
+        const q = pts[i], enroute = p.type !== 'DPT' && p.type !== 'DST';
+        return Math.abs(p.lat - q.lat) < 0.001 && Math.abs(p.lon - q.lon) < 0.001 && !(enroute && q.alt > 0 && q.alt !== p.alt) && !(q.spd > 0 && q.spd !== p.spd);
+      });
+    },
+    geofsSignature: (pts) => pts.map((p) => `${p.ident},${p.lat.toFixed(4)},${p.lon.toFixed(4)},${p.alt || 0},${p.spd || 0}`).join(';'),
+    rememberGeofs(sig) { if (sig !== this.geofsSeen) { this.geofsSeen = sig; store.set('geofsSeen', sig); } },
+    loadGeofsPlan(pts) {
+      const plan = emptyPlan(), last = pts.length - 1;
+      const isAirport = (p, type) => p.type === type || !!nav.airport(p.ident) || (nav.state !== 'ready' && /^[A-Z]{4}$/.test(p.ident));
+      plan.legs = pts.map((p, i) => {
+        const apt = (i === 0 && isAirport(p, 'DPT')) || (i === last && isAirport(p, 'DST'));
+        if (apt) plan[i === 0 ? 'from' : 'to'] = p.ident;
+        return mkLeg({ kind: apt ? 'APT' : p.type === 'RNW' ? 'RWY' : 'WPT', ident: p.ident, lat: p.lat, lon: p.lon, elev: apt ? nav.airport(p.ident)?.elev : undefined,
+          altCstr: !apt && p.alt > 0 ? p.alt : null, spdCstr: p.spd > 0 ? p.spd : null });
+      });
+      const runway = (leg, icao) => {
+        if (leg?.kind !== 'RWY' || !icao) return null;
+        return nav.airport(icao)?.runways.find((r) => leg.ident.endsWith(r.ident))?.ident || null;
+      };
+      plan.depRwy = runway(plan.legs[1], plan.from);
+      plan.arrRwy = runway(plan.legs[last - 1], plan.to);
+      // In the air, the TO waypoint is the end of the leg the aircraft is nearest to.
+      const t = telemetry.read();
+      if (t.valid && !t.ground) {
+        let best = Infinity;
+        for (let i = 1; i <= last; i++) {
+          const a = plan.legs[i - 1], b = plan.legs[i], excess = distNm(t, a) + distNm(t, b) - distNm(a, b);
+          if (excess < best) { best = excess; plan.active = i; }
+        }
+      } else this.phase = 'PREFLIGHT';
+      this.plan = tidy(plan); this.tmpy = null; this.fromRecord = null;
+      this.save();
+    },
+    // Returns true when a new plan was loaded. A change must hold for one second, so a half-built import is not taken.
+    watchGeofs() {
+      const pts = this.readGeofsPlan();
+      if (!pts) return false;
+      if (pts.length < 2) { this.geofsPending = null; if (!pts.length) this.rememberGeofs(''); return false; }
+      const sig = this.geofsSignature(pts);
+      if (sig === this.geofsSeen) return false;
+      if (sig !== this.geofsPending) { this.geofsPending = sig; return false; }
+      this.rememberGeofs(sig);
+      if (this.sameAsActive(pts)) return false; // for example the plan this MCDU just sent
+      this.loadGeofsPlan(pts);
+      return true;
+    },
+
+    /* ---- Sending the MCDU plan to GeoFS, verified by reading it back ---- */
     geofsJson() {
       const pts = this.plan.legs.filter(isPoint).filter((l) => l.kind !== 'TP');
       return pts.map((l, i) => {
@@ -479,10 +551,10 @@
       this.geofsStatus = 'SEND FAILED';
       for (const payload of [want, JSON.stringify(want)]) {
         try { fp.import(clone(payload)); } catch (e) { warn('flightPlan.import failed', e); }
-        if (matches()) { this.geofsStatus = 'SENT AND VERIFIED'; break; }
+        if (matches()) { this.geofsStatus = 'SENT AND VERIFIED'; this.rememberGeofs(this.geofsSignature(this.readGeofsPlan())); break; }
       }
       // import() may finish later; look once more before giving up.
-      if (this.geofsStatus === 'SEND FAILED') setTimeout(() => { if (matches()) { this.geofsStatus = 'SENT AND VERIFIED'; changed(); } }, 2500);
+      if (this.geofsStatus === 'SEND FAILED') setTimeout(() => { if (matches()) { this.geofsStatus = 'SENT AND VERIFIED'; this.rememberGeofs(this.geofsSignature(this.readGeofsPlan())); changed(); } }, 2500);
       changed();
     }
   };
@@ -659,8 +731,16 @@
     s.label(2, 'l', T('STATUS', 'w', true));
     s.data(2, 'l', T(fmgs.geofsStatus, fmgs.geofsStatus === 'SENT AND VERIFIED' ? 'g' : 'a'));
     s.field('l', 3, 'GEOFS JSON', T('<SAVE FILE'), () => { download(`${fmgs.plan.from || 'fpln'}-${fmgs.plan.to || ''}.json`, JSON.stringify(fmgs.geofsJson(), null, 1)); });
-    s.data(4, 'c', T('AP NAV MODE IS SET BY YOU', 'w', true));
-    s.data(5, 'c', T('RESEND AFTER PLAN CHANGES', 'w', true));
+    s.field('l', 4, 'NAV PANEL PLAN', T('<LOAD INTO MCDU', 'c'), () => {
+      const pts = fmgs.readGeofsPlan();
+      if (!pts || pts.length < 2) {
+        const raw = G()?.flightPlan?.waypointArray;
+        if (raw?.length) log('unreadable GeoFS flight plan', raw);
+        return raw?.length > 1 ? 'GEOFS F-PLN UNREADABLE' : 'NO GEOFS F-PLN';
+      }
+      fmgs.loadGeofsPlan(pts); m.go('fpln');
+    });
+    s.data(5, 'c', T('AP NAV MODE IS SET BY YOU', 'w', true));
     s.field('l', 6, null, T('<RETURN'), link(m, 'menu'));
     return s;
   };
@@ -674,7 +754,7 @@
       if (!r) return 'NOT IN DATABASE';
       fmgs.plan = tidy(clone(r)); fmgs.tmpy = null; fmgs.phase = 'PREFLIGHT'; i.coRte = t;
     }, () => { i.coRte = ''; }));
-    s.field('r', 1, 'FROM/TO   ', p.from ? T(`${p.from}/${p.to}`, 'c') : boxes('□□□□/□□□□'), (sp) => {
+    s.field('r', 1, 'FROM/TO   ', p.from || p.to ? T(`${p.from || '----'}/${p.to || '----'}`, 'c') : boxes('□□□□/□□□□'), (sp) => {
       if (!sp) return p.from ? { copy: `${p.from}/${p.to}` } : undefined;
       if (sp === 'CLR') return 'NOT ALLOWED';
       const x = sp.match(/^([A-Z0-9]{4})\/([A-Z0-9]{4})$/);
@@ -1647,6 +1727,7 @@
       if (!ac || !v || !window.Cesium) return;
       if (!isTargetAircraft(ac)) { this.teardown(); return; }
       if (nav.state === 'idle') nav.load(); // downloaded only once an A320neo is flown
+      if (fmgs.watchGeofs()) units.forEach((u) => { u.scroll = 0; u.message('GEOFS F-PLN LOADED'); });
       fmgs.update();
       const anchor = anchorCandidates(ac).find((c) => c.key === LAYOUT.anchor);
       const s = this.session;
@@ -1700,7 +1781,7 @@
   }, 200);
 
   window.GeoFSMCDU = {
-    version: '1.2.0', units, app, fmgs, nav,
+    version: '1.3.0', units, app, fmgs, nav,
     setFuelProvider(fn) { telemetry.fuelProvider = fn; },
     destroy() { clearInterval(slow); clearInterval(fast); abort.abort(); app.teardown(); delete window.GeoFSMCDU; }
   };
